@@ -3,6 +3,9 @@ use crate::model::{
     BuildMode, Device, LogLevel, LogLine, ProjectInfo, ProjectKind, RunConfig, RunConfigKind,
     SdkCatalog, SessionStatus,
 };
+use crate::process_guard::{
+    configure_isolated_process_group, kill_process_tree, register_child, unregister_child,
+};
 use crate::project::{capitalize_first, detect_android_package_id};
 use crate::sdk::build_process_env;
 use chrono::Local;
@@ -212,6 +215,7 @@ fn spawn_flutter_run(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        configure_isolated_process_group(&mut cmd);
         for (k, v) in &env {
             cmd.env(k, v);
         }
@@ -229,6 +233,8 @@ fn spawn_flutter_run(
                 return;
             }
         };
+        let child_pid = child.id();
+        register_child(child_pid);
 
         let mut stdin = child.stdin.take();
         let stdout = child.stdout.take();
@@ -297,11 +303,14 @@ fn spawn_flutter_run(
                                 let _ = inp.write_all(b"q").await;
                                 let _ = inp.flush().await;
                             }
-                            // Wait up to 2.5s for clean shutdown, then force kill
-                            let waited = tokio::time::timeout(Duration::from_millis(2500), child.wait()).await;
+                            // Wait briefly for clean shutdown, then kill the entire process group
+                            let waited = tokio::time::timeout(Duration::from_millis(1200), child.wait()).await;
                             if waited.is_err() {
+                                kill_process_tree(child_pid);
                                 let _ = child.kill().await;
                                 let _ = child.wait().await;
+                            } else {
+                                unregister_child(child_pid);
                             }
                             if !batch.is_empty() {
                                 let _ = event_tx.send(RunnerEvent::Lines(std::mem::take(&mut batch)));
@@ -363,6 +372,7 @@ fn spawn_flutter_run(
         }
 
         let exit_code = child.wait().await.ok().and_then(|s| s.code());
+        unregister_child(child_pid);
         if exit_code == Some(0) {
             let _ = event_tx.send(RunnerEvent::Status(SessionStatus::Stopped));
         } else {
@@ -469,6 +479,7 @@ fn spawn_android_run(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        configure_isolated_process_group(&mut cmd);
         for (k, v) in &env {
             cmd.env(k, v);
         }
@@ -486,6 +497,8 @@ fn spawn_android_run(
                 return;
             }
         };
+        let child_pid = child.id();
+        register_child(child_pid);
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -523,10 +536,11 @@ fn spawn_android_run(
                 Some(rcmd) = cmd_rx.recv() => {
                     if matches!(rcmd, RunnerCommand::Stop) {
                         let _ = event_tx.send(RunnerEvent::Status(SessionStatus::Stopping));
+                        kill_process_tree(child_pid);
                         let _ = child.kill().await;
                         let _ = child.wait().await;
                         let _ = event_tx.send(RunnerEvent::Lines(vec![make_system_log(
-                            "■ 已取消 Gradle 构建",
+                            "[STOP] 已取消 Gradle 构建",
                             LogLevel::System,
                         )]));
                         let _ = event_tx.send(RunnerEvent::Status(SessionStatus::Stopped));
@@ -574,6 +588,7 @@ fn spawn_android_run(
         }
 
         let status = child.wait().await.ok();
+        unregister_child(child_pid);
         if !status.is_some_and(|s| s.success()) {
             let code = status.and_then(|s| s.code());
             let _ = event_tx.send(RunnerEvent::Status(SessionStatus::Failed(format!(
@@ -751,6 +766,7 @@ pub fn spawn_maintenance_task(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        configure_isolated_process_group(&mut cmd);
         for (k, v) in &env {
             cmd.env(k, v);
         }
@@ -768,6 +784,8 @@ pub fn spawn_maintenance_task(
                 return;
             }
         };
+        let child_pid = child.id();
+        register_child(child_pid);
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -799,6 +817,7 @@ pub fn spawn_maintenance_task(
         loop {
             tokio::select! {
                 Some(RunnerCommand::Stop) = cmd_rx.recv() => {
+                    kill_process_tree(child_pid);
                     let _ = child.kill().await;
                     let _ = child.wait().await;
                     let _ = event_tx.send(RunnerEvent::Status(SessionStatus::Stopped));
@@ -829,6 +848,7 @@ pub fn spawn_maintenance_task(
         }
 
         let status = child.wait().await.ok();
+        unregister_child(child_pid);
         if status.is_some_and(|s| s.success()) {
             let _ = event_tx.send(RunnerEvent::Lines(vec![make_system_log(
                 format!("✓ {} 执行完成", action.title()),

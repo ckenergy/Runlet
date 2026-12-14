@@ -3,6 +3,7 @@ mod devices;
 mod ipc;
 mod logcat;
 mod model;
+mod process_guard;
 mod project;
 mod runner;
 mod sdk;
@@ -41,13 +42,29 @@ fn main() -> iced::Result {
         }
     }
 
+    #[cfg(unix)]
+    {
+        extern "C" fn on_process_exit() {
+            process_guard::kill_all_tracked_children();
+            ipc::cleanup_socket(&ipc::socket_path());
+        }
+        unsafe {
+            libc::atexit(on_process_exit);
+        }
+    }
+
     let default_font = init_cjk_fonts();
 
-    iced::daemon(App::title, App::update, App::view)
+    let result = iced::daemon(App::title, App::update, App::view)
         .subscription(App::subscription)
         .theme(App::theme)
         .default_font(default_font)
-        .run_with(move || App::new(cli_paths, open_logcat_only))
+        .run_with(move || App::new(cli_paths, open_logcat_only));
+
+    // Guarantee all subprocess groups and IPC socket are cleaned up when the GUI loop ends
+    process_guard::kill_all_tracked_children();
+    ipc::cleanup_socket(&ipc::socket_path());
+    result
 }
 
 /// Ensure macOS 15+ / 26+ / 27+ (where Apple moved `PingFang.ttc` into `/System/Library/AssetsV2/`)

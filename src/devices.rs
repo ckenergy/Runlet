@@ -1,4 +1,5 @@
 use crate::model::{Device, DevicePlatform, DeviceState, ResolvedProjectSdk, SdkCatalog};
+use crate::process_guard::{configure_isolated_process_group, register_child, unregister_child};
 use crate::sdk::build_process_env;
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -28,8 +29,9 @@ pub async fn discover_devices(
     let mut running_avds: HashSet<String> = HashSet::new();
 
     // 1. Query `adb devices -l`
-    if let Some(adb) = &catalog.adb_path
-        && let Ok(out) = run_short_cmd(adb.to_string_lossy().as_ref(), &["devices", "-l"], &env, 5).await {
+    if let Some(adb) = &catalog.adb_path {
+        ensure_adb_server_detached(adb, &env).await;
+        if let Ok(out) = run_short_cmd(adb.to_string_lossy().as_ref(), &["devices", "-l"], &env, 5).await {
             for dev in parse_adb_devices(&out) {
                 if dev.is_emulator
                     && let Ok(avd_out) = run_short_cmd(
@@ -39,13 +41,15 @@ pub async fn discover_devices(
                         2,
                     )
                     .await
-                        && let Some(avd) = avd_out.lines().next().map(str::trim).filter(|s| !s.is_empty() && *s != "OK") {
-                            running_avds.insert(avd.to_string());
-                        }
+                    && let Some(avd) = avd_out.lines().next().map(str::trim).filter(|s| !s.is_empty() && *s != "OK")
+                {
+                    running_avds.insert(avd.to_string());
+                }
                 connected_ids.insert(dev.id.clone());
                 connected.push(dev);
             }
         }
+    }
 
     // 2. Query `flutter devices --machine` when Flutter SDK is available
     if include_flutter {
@@ -282,6 +286,47 @@ pub async fn launch_android_emulator(catalog: SdkCatalog, avd_name: String) -> R
         .ok_or_else(|| "未找到 Android emulator 可执行文件".to_string())?;
     let env = build_process_env(&catalog, None);
 
+    // On macOS, launch via `launchctl submit` so the emulator runs outside Runlet.app's
+    // macOS coalition (preventing Dock from showing "Running in Background" after quitting Runlet).
+    #[cfg(target_os = "macos")]
+    {
+        let label = format!(
+            "com.runlet.avd.{}",
+            avd_name
+                .chars()
+                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                .collect::<String>()
+        );
+        let _ = Command::new("launchctl")
+            .args(["remove", &label])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        let mut lcmd = Command::new("launchctl");
+        lcmd.args([
+            "submit",
+            "-l",
+            &label,
+            "--",
+            emulator.to_string_lossy().as_ref(),
+            "-avd",
+            &avd_name,
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+        for (k, v) in &env {
+            lcmd.env(k, v);
+        }
+        if lcmd.status().await.is_ok_and(|s| s.success()) {
+            return Ok(format!(
+                "正在启动 Android 模拟器: {avd_name}（启动完成后将自动出现在设备列表中）"
+            ));
+        }
+    }
+
     let mut cmd = Command::new(&emulator);
     cmd.arg("-avd")
         .arg(&avd_name)
@@ -319,13 +364,71 @@ pub async fn launch_ios_simulator() -> Result<String, String> {
 
 pub async fn restart_flutter_daemon(catalog: SdkCatalog, resolved_sdk: Option<ResolvedProjectSdk>) -> Result<String, String> {
     let env = build_process_env(&catalog, resolved_sdk.as_ref());
-    // Gracefully terminate stale flutter daemon processes if any, and restart adb if needed
+    // Gracefully terminate stale flutter daemon processes if any, and restart adb detached
     #[cfg(unix)]
     let _ = run_short_cmd("pkill", &["-f", "flutter_tools.*daemon"], &env, 3).await;
     if let Some(adb) = &catalog.adb_path {
-        let _ = run_short_cmd(adb.to_string_lossy().as_ref(), &["start-server"], &env, 5).await;
+        ensure_adb_server_detached(adb, &env).await;
     }
     Ok("已重置 Flutter Daemon 并刷新设备服务".to_string())
+}
+
+/// On macOS, if `adb` server isn't listening on `127.0.0.1:5037`, start it via `launchctl submit`
+/// so `adb fork-server` runs under `launchd` instead of inside `Runlet.app`'s macOS coalition.
+/// Otherwise macOS Dock keeps showing Runlet as "Running in Background" (`exited-with-subordinates`)
+/// even after `runlet` has completely exited.
+async fn ensure_adb_server_detached(adb: &std::path::Path, env: &[(String, String)]) {
+    #[cfg(target_os = "macos")]
+    {
+        if std::net::TcpStream::connect_timeout(
+            &"127.0.0.1:5037".parse().unwrap(),
+            Duration::from_millis(60),
+        )
+        .is_ok()
+        {
+            return;
+        }
+        let label = "com.runlet.adb-server";
+        let _ = Command::new("launchctl")
+            .args(["remove", label])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+        let mut cmd = Command::new("launchctl");
+        cmd.args(["submit", "-l", label, "--", adb.to_string_lossy().as_ref(), "start-server"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        for (k, v) in env {
+            cmd.env(k, v);
+        }
+        let _ = tokio::time::timeout(Duration::from_secs(5), cmd.status()).await;
+        // Wait briefly for port 5037 to come up, then remove the transient launchd job label
+        for _ in 0..15 {
+            if std::net::TcpStream::connect_timeout(
+                &"127.0.0.1:5037".parse().unwrap(),
+                Duration::from_millis(40),
+            )
+            .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        let _ = Command::new("launchctl")
+            .args(["remove", label])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .await;
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (adb, env);
+    }
 }
 
 pub async fn adb_connect_wireless(catalog: SdkCatalog, address: String) -> Result<String, String> {
@@ -460,13 +563,25 @@ async fn run_short_cmd(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    configure_isolated_process_group(&mut cmd);
     for (k, v) in env {
         cmd.env(k, v);
     }
 
-    let output = tokio::time::timeout(Duration::from_secs(timeout_secs), cmd.output())
-        .await
-        .map_err(|_| format!("命令超时: {bin}"))?
+    let child = cmd
+        .spawn()
+        .map_err(|e| format!("执行 {bin} 失败: {e}"))?;
+    let pid = child.id();
+    register_child(pid);
+
+    let res = tokio::time::timeout(Duration::from_secs(timeout_secs), child.wait_with_output()).await;
+    unregister_child(pid);
+
+    let output = res
+        .map_err(|_| {
+            crate::process_guard::kill_process_tree(pid);
+            format!("命令超时: {bin}")
+        })?
         .map_err(|e| format!("执行 {bin} 失败: {e}"))?;
 
     let stdout = String::from_utf8_lossy(&output.stdout).to_string();

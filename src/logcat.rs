@@ -1,4 +1,7 @@
 use crate::model::{LogLevel, LogLine, SdkCatalog};
+use crate::process_guard::{
+    configure_isolated_process_group, kill_process_tree, register_child, unregister_child,
+};
 use crate::sdk::build_process_env;
 use chrono::Local;
 use regex::Regex;
@@ -128,6 +131,7 @@ pub fn start_logcat_stream(
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        configure_isolated_process_group(&mut cmd);
         for (k, v) in &env {
             cmd.env(k, v);
         }
@@ -139,6 +143,8 @@ pub fn start_logcat_stream(
                 return;
             }
         };
+        let child_pid = child.id();
+        register_child(child_pid);
 
         let Some(stdout) = child.stdout.take() else {
             let _ = event_tx.send(LogcatEvent::Ended("无法读取 logcat 输出流".to_string()));
@@ -154,6 +160,7 @@ pub fn start_logcat_stream(
             tokio::select! {
                 _ = stop_rx.changed() => {
                     if *stop_rx.borrow() {
+                        kill_process_tree(child_pid);
                         let _ = child.kill().await;
                         break;
                     }
@@ -199,6 +206,8 @@ pub fn start_logcat_stream(
                 }
             }
         }
+        let _ = child.wait().await;
+        unregister_child(child_pid);
     });
 
     LogcatHandle { stop_tx }

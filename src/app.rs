@@ -10,6 +10,7 @@ use crate::model::{
     ProjectKind, RunConfig, RunConfigKind, RunConfigSource, SdkCatalog, SessionStatus,
     canonical_path_key,
 };
+use crate::process_guard::kill_all_tracked_children;
 use crate::project::{detect_android_package_id, inspect_project};
 use crate::runner::{
     MaintenanceAction, RunnerEvent, RunnerHandle, make_system_log, spawn_maintenance_task,
@@ -419,7 +420,9 @@ pub enum BackendEvent {
 #[derive(Debug, Clone)]
 pub enum Message {
     WindowOpened(window::Id),
+    WindowCloseRequested(window::Id),
     WindowClosed(window::Id),
+    QuitApp,
     Backend(BackendEvent),
 
     // Device discovery & actions
@@ -642,12 +645,13 @@ impl App {
             }),
         );
 
+        let close_req_sub = window::close_requests().map(Message::WindowCloseRequested);
         let close_sub = window::close_events().map(Message::WindowClosed);
         // Periodic lightweight ADB-only poll (never invokes `flutter devices`, avoiding Flutter's startup lock!)
         let refresh_tick = iced::time::every(Duration::from_secs(8)).map(|_| Message::PollAdbDevices);
         let keys = keyboard::on_key_press(|key, modifiers| Some(Message::KeyPressed(key, modifiers)));
 
-        Subscription::batch([backend_sub, close_sub, refresh_tick, keys])
+        Subscription::batch([backend_sub, close_req_sub, close_sub, refresh_tick, keys])
     }
 
     pub fn view(&self, win_id: window::Id) -> Element<'_, Message> {
@@ -660,33 +664,10 @@ impl App {
                 self.focused_window = Some(id);
                 Task::none()
             }
-            Message::WindowClosed(id) => {
-                // Save current open project list BEFORE dropping the last project window
-                // so reopening the app restores the last open project(s).
-                let open_project_count = self
-                    .windows
-                    .values()
-                    .filter(|w| matches!(w, WindowState::Project(_)))
-                    .count();
-                if let Some(mut state) = self.windows.remove(&id) {
-                    match &mut state {
-                        WindowState::Project(pw) => pw.stop_all_sessions(),
-                        WindowState::StandaloneLogcat(lw) => lw.tab.stop_all(),
-                        WindowState::Launcher => {}
-                    }
-                }
-                if open_project_count > 1 {
-                    self.persist_open_projects();
-                }
-                if self.focused_window == Some(id) {
-                    self.focused_window = self.windows.keys().next().copied();
-                }
-                if self.windows.is_empty() {
-                    let _ = save_store(&self.store);
-                    cleanup_socket(&socket_path());
-                    return iced::exit();
-                }
-                Task::none()
+            Message::WindowCloseRequested(id) => self.close_window_cleanly(id, true),
+            Message::WindowClosed(id) => self.close_window_cleanly(id, false),
+            Message::QuitApp => {
+                self.shutdown_and_exit_now();
             }
             Message::Backend(ev) => self.handle_backend_event(ev),
 
@@ -1417,6 +1398,8 @@ impl App {
         if modifiers.command()
             && let keyboard::Key::Character(ref ch) = key {
                 match ch.to_lowercase().as_str() {
+                    "q" => return self.update(Message::QuitApp),
+                    "w" => return self.update(Message::WindowCloseRequested(win_id)),
                     "o" => return self.update(Message::PickProjectFolder),
                     "k" => {
                         let active_tab_id = match self.windows.get(&win_id) {
@@ -1622,6 +1605,7 @@ impl App {
         let (id, task) = window::open(window::Settings {
             size: Size::new(680.0, 500.0),
             min_size: Some(Size::new(520.0, 380.0)),
+            exit_on_close_request: false,
             ..Default::default()
         });
         self.windows.insert(id, WindowState::Launcher);
@@ -1633,6 +1617,7 @@ impl App {
         let (id, task) = window::open(window::Settings {
             size: Size::new(1080.0, 680.0),
             min_size: Some(Size::new(760.0, 440.0)),
+            exit_on_close_request: false,
             ..Default::default()
         });
         let tab_id = format!("logcat-{}", Uuid::new_v4());
@@ -1731,6 +1716,7 @@ impl App {
         let (id, open_task) = window::open(window::Settings {
             size: Size::new(1160.0, 740.0),
             min_size: Some(Size::new(820.0, 480.0)),
+            exit_on_close_request: false,
             ..Default::default()
         });
 
@@ -1771,6 +1757,53 @@ impl App {
             self.store.last_open_projects = paths;
         }
         let _ = save_store(&self.store);
+    }
+
+    fn close_window_cleanly(&mut self, id: window::Id, issue_close_cmd: bool) -> Task<Message> {
+        let open_project_count = self
+            .windows
+            .values()
+            .filter(|w| matches!(w, WindowState::Project(_)))
+            .count();
+        if let Some(mut state) = self.windows.remove(&id) {
+            match &mut state {
+                WindowState::Project(pw) => pw.stop_all_sessions(),
+                WindowState::StandaloneLogcat(lw) => lw.tab.stop_all(),
+                WindowState::Launcher => {}
+            }
+        }
+        if open_project_count > 1 {
+            self.persist_open_projects();
+        }
+        if self.focused_window == Some(id) {
+            self.focused_window = self.windows.keys().next().copied();
+        }
+        if self.windows.is_empty() {
+            self.shutdown_and_exit_now();
+        }
+        if issue_close_cmd {
+            window::close(id)
+        } else {
+            Task::none()
+        }
+    }
+
+    fn stop_all_and_cleanup(&mut self) {
+        self.persist_open_projects();
+        for state in self.windows.values_mut() {
+            match state {
+                WindowState::Project(pw) => pw.stop_all_sessions(),
+                WindowState::StandaloneLogcat(lw) => lw.tab.stop_all(),
+                WindowState::Launcher => {}
+            }
+        }
+        kill_all_tracked_children();
+        cleanup_socket(&socket_path());
+    }
+
+    fn shutdown_and_exit_now(&mut self) -> ! {
+        self.stop_all_and_cleanup();
+        std::process::exit(0);
     }
 
     fn trigger_device_refresh(&mut self, include_flutter_cli: bool) -> Task<Message> {
@@ -2201,6 +2234,12 @@ impl App {
             .iter()
             .filter(|d| d.platform == DevicePlatform::Android && d.is_runnable_now())
             .collect()
+    }
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        self.stop_all_and_cleanup();
     }
 }
 
