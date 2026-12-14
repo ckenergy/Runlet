@@ -72,7 +72,7 @@ impl RunnerHandle {
 pub fn make_system_log(text: impl Into<String>, level: LogLevel) -> LogLine {
     let text = text.into();
     LogLine {
-        _seq: next_log_seq(),
+        seq: next_log_seq(),
         timestamp: Local::now().format("%H:%M:%S%.3f").to_string(),
         level,
         tag: Some("Runlet".to_string()),
@@ -349,7 +349,7 @@ fn spawn_flutter_run(
 
                             let level = classify_console_line(&clean, is_stderr);
                             batch.push(LogLine {
-                                _seq: next_log_seq(),
+                                seq: next_log_seq(),
                                 timestamp: Local::now().format("%H:%M:%S%.3f").to_string(),
                                 level,
                                 tag: if is_stderr { Some("stderr".to_string()) } else { None },
@@ -565,7 +565,7 @@ fn spawn_android_run(
                             }
                             let level = classify_console_line(&clean, is_stderr);
                             batch.push(LogLine {
-                                _seq: next_log_seq(),
+                                seq: next_log_seq(),
                                 timestamp: Local::now().format("%H:%M:%S%.3f").to_string(),
                                 level,
                                 tag: Some("Gradle".to_string()),
@@ -831,7 +831,7 @@ pub fn spawn_maintenance_task(
                             if !clean.trim().is_empty() {
                                 let level = classify_console_line(&clean, is_stderr);
                                 let _ = event_tx.send(RunnerEvent::Lines(vec![LogLine {
-                                    _seq: next_log_seq(),
+                                    seq: next_log_seq(),
                                     timestamp: Local::now().format("%H:%M:%S%.3f").to_string(),
                                     level,
                                     tag: Some(action.title().to_string()),

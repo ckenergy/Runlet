@@ -271,8 +271,19 @@ pub fn view_single_tab_console<'a>(
         .filter(|l| tab.filter.matches(l, compiled_re.as_ref()))
         .collect();
     let total_matching = matching.len();
-    let start_idx = total_matching.saturating_sub(MAX_RENDERED_LINES);
-    let visible = &matching[start_idx..];
+    let visible: &[&_] = if let Some(anchor_seq) = tab.paused_anchor_seq {
+        // Keep the top anchored so visible rows NEVER shift while paused,
+        // while still appending newly arrived lines below so the user can scroll down freely.
+        let start_idx = matching
+            .iter()
+            .position(|l| l.seq >= anchor_seq)
+            .unwrap_or_else(|| total_matching.saturating_sub(MAX_RENDERED_LINES));
+        let end_idx = (start_idx + 2400).min(total_matching);
+        &matching[start_idx..end_idx]
+    } else {
+        let start_idx = total_matching.saturating_sub(MAX_RENDERED_LINES);
+        &matching[start_idx..]
+    };
 
     let mut log_col = column![].spacing(1).padding(Padding::from([6, 10]));
 
@@ -336,11 +347,13 @@ pub fn view_single_tab_console<'a>(
         }
     }
 
+    let scroll_tab_id = tab.id.clone();
     let log_scroll = scrollable(log_col)
         .id(tab.scroll_id.clone())
         .width(Length::Fill)
         .height(Length::Fill)
-        .style(theme::dark_scrollable);
+        .style(theme::dark_scrollable)
+        .on_scroll(move |vp| Message::LogScrolled(win_id, scroll_tab_id.clone(), vp));
 
     let mut root_col = column![].width(Length::Fill).height(Length::Fill);
     if let Some(sub) = sub_header {
@@ -532,14 +545,22 @@ fn view_filter_bar<'a>(win_id: window::Id, tab: &'a ConsoleTab) -> Element<'a, M
         ))
         .on_press(Message::ToggleRegex(win_id, tid.clone()));
 
+    let pending_n = tab.new_lines_while_paused;
+    let auto_scroll_label = if tab.filter.auto_scroll {
+        "滚底".to_string()
+    } else if pending_n > 0 {
+        format!("暂停 (+{pending_n})")
+    } else {
+        "暂停".to_string()
+    };
     let auto_scroll_btn = button(
         row![
             if tab.filter.auto_scroll {
                 icons::arrow_down(11.0, theme::FLUTTER_CYAN)
             } else {
-                icons::pause(11.0, theme::TEXT_MUTED)
+                icons::pause(11.0, theme::WARN_AMBER)
             },
-            text(if tab.filter.auto_scroll { "滚底" } else { "暂停" }).size(11),
+            text(auto_scroll_label).size(11),
         ]
         .spacing(4)
         .align_y(Alignment::Center),

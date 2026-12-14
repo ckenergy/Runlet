@@ -149,15 +149,13 @@ fn view_project_window<'a>(
         .width(Length::Fill)
         .height(Length::Fill);
 
-    if matches!(pw.overlay, ActiveOverlay::None) {
-        base.into()
-    } else {
-        let overlay_el = overlays::view_overlay(app, win_id, pw);
-        stack![base, overlay_el]
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .into()
+    // Always keep `base` at index 0 of a `stack!` so opening/closing any dropdown or modal
+    // never changes the widget tree structure or resets `scrollable` state to y=0.
+    let mut layers = stack![base].width(Length::Fill).height(Length::Fill);
+    if !matches!(pw.overlay, ActiveOverlay::None) {
+        layers = layers.push(overlays::view_overlay(app, win_id, pw));
     }
+    layers.into()
 }
 
 fn view_standalone_logcat_window<'a>(

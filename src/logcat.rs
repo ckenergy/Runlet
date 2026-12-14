@@ -53,7 +53,7 @@ pub fn parse_logcat_line(raw: &str, seq: u64) -> LogLine {
         let tag = Some(caps[4].trim().to_string());
         let text = caps[5].to_string();
         return LogLine {
-            _seq: seq,
+            seq,
             timestamp,
             level: LogLevel::from_logcat_char(level_char),
             tag,
@@ -64,7 +64,7 @@ pub fn parse_logcat_line(raw: &str, seq: u64) -> LogLine {
     }
 
     LogLine {
-        _seq: seq,
+        seq,
         timestamp: Local::now().format("%H:%M:%S%.3f").to_string(),
         level: LogLevel::System,
         tag: Some("logcat".to_string()),
@@ -176,6 +176,10 @@ pub fn start_logcat_stream(
                         Ok(Some(raw)) => {
                             let parsed = parse_logcat_line(&raw, next_log_seq());
                             if let Some(pkg) = &package_filter {
+                                // Ignore our own `pidof -s <pkg>` polling echo from `adbd`
+                                if parsed.tag.as_deref() == Some("adbd") && raw.contains("pidof -s") {
+                                    continue;
+                                }
                                 let target_pid = pid_rx.borrow().clone();
                                 let matches_pid = target_pid
                                     .as_deref()

@@ -364,7 +364,7 @@ impl LogLevel {
 
 #[derive(Debug, Clone)]
 pub struct LogLine {
-    pub _seq: u64,
+    pub seq: u64,
     pub timestamp: String,
     pub level: LogLevel,
     pub tag: Option<String>,

@@ -161,9 +161,39 @@ pub struct ConsoleTab {
     pub kind: TabKind,
     pub filter: LogFilter,
     pub scroll_id: scrollable::Id,
+    /// When auto_scroll is paused, pin the top rendered line `seq` so existing visible lines never shift
+    /// while newly arriving logs still append below and remain scrollable.
+    pub paused_anchor_seq: Option<u64>,
+    pub new_lines_while_paused: usize,
 }
 
 impl ConsoleTab {
+    pub fn pin_current_view_anchor(&mut self) {
+        if self.paused_anchor_seq.is_some() {
+            return;
+        }
+        let compiled = self.filter.compile_regex();
+        let matching_seqs: Vec<u64> = self
+            .active_logs()
+            .iter()
+            .filter(|l| self.filter.matches(l, compiled.as_ref()))
+            .map(|l| l.seq)
+            .collect();
+        let start_idx = matching_seqs.len().saturating_sub(800);
+        self.paused_anchor_seq = matching_seqs.get(start_idx).copied();
+    }
+
+    pub fn resume_auto_scroll(&mut self) {
+        self.filter.auto_scroll = true;
+        self.paused_anchor_seq = None;
+        self.new_lines_while_paused = 0;
+    }
+
+    pub fn clear_active_logs(&mut self) {
+        self.active_logs_mut().clear();
+        self.paused_anchor_seq = None;
+        self.new_lines_while_paused = 0;
+    }
     pub fn active_logs(&self) -> &VecDeque<LogLine> {
         match &self.kind {
             TabKind::RunSession {
@@ -480,6 +510,7 @@ pub enum Message {
     LogSearchChanged(window::Id, String, String),
     ToggleRegex(window::Id, String),
     ToggleAutoScroll(window::Id, String),
+    LogScrolled(window::Id, String, scrollable::Viewport),
     ClearTabLogs(window::Id, String),
     CopyLogs(window::Id, String, CopyMode),
     CopySingleLine(window::Id, String),
@@ -1077,11 +1108,14 @@ impl App {
             }
             Message::ToggleAutoScroll(win_id, tab_id) => {
                 let snap_id = if let Some(tab) = self.find_tab_mut(win_id, &tab_id) {
-                    tab.filter.auto_scroll = !tab.filter.auto_scroll;
                     if tab.filter.auto_scroll {
-                        Some(tab.scroll_id.clone())
-                    } else {
+                        tab.filter.auto_scroll = false;
+                        tab.pin_current_view_anchor();
+                        tab.new_lines_while_paused = 0;
                         None
+                    } else {
+                        tab.resume_auto_scroll();
+                        Some(tab.scroll_id.clone())
                     }
                 } else {
                     None
@@ -1091,9 +1125,27 @@ impl App {
                 }
                 Task::none()
             }
+            Message::LogScrolled(win_id, tab_id, viewport) => {
+                if let Some(tab) = self.find_tab_mut(win_id, &tab_id) {
+                    let max_y = viewport.content_bounds().height - viewport.bounds().height;
+                    let abs_y = viewport.absolute_offset().y;
+                    if tab.filter.auto_scroll {
+                        // Auto-pause when the user scrolls up >24px from bottom
+                        if max_y > 24.0 && abs_y < max_y - 24.0 {
+                            tab.filter.auto_scroll = false;
+                            tab.pin_current_view_anchor();
+                            tab.new_lines_while_paused = 0;
+                        }
+                    } else if max_y > 24.0 && abs_y >= max_y - 4.0 && tab.new_lines_while_paused > 0 {
+                        // User scrolled all the way down to the latest lines -> smoothly resume auto-scroll
+                        tab.resume_auto_scroll();
+                    }
+                }
+                Task::none()
+            }
             Message::ClearTabLogs(win_id, tab_id) => {
                 if let Some(tab) = self.find_tab_mut(win_id, &tab_id) {
-                    tab.active_logs_mut().clear();
+                    tab.clear_active_logs();
                 }
                 Task::none()
             }
@@ -1467,13 +1519,18 @@ impl App {
                                 TabKind::RunSession { view, .. } => *view == StreamView::RunOutput,
                                 _ => true,
                             };
+                            let added = lines.len();
                             match &mut tab.kind {
                                 TabKind::RunSession { run_logs, .. } => push_logs(run_logs, lines),
                                 TabKind::Maintenance { logs, .. } => push_logs(logs, lines),
                                 TabKind::StandaloneLogcat { logs, .. } => push_logs(logs, lines),
                             }
-                            if is_showing_run && tab.filter.auto_scroll {
-                                should_snap = Some(tab.scroll_id.clone());
+                            if is_showing_run {
+                                if tab.filter.auto_scroll {
+                                    should_snap = Some(tab.scroll_id.clone());
+                                } else {
+                                    tab.new_lines_while_paused += added;
+                                }
                             }
                         }
                         RunnerEvent::Status(new_status) => {
@@ -1540,6 +1597,7 @@ impl App {
                                 TabKind::StandaloneLogcat { .. } => true,
                                 _ => false,
                             };
+                            let added = lines.len();
                             match &mut tab.kind {
                                 TabKind::RunSession {
                                     app_logcat_logs, ..
@@ -1547,8 +1605,12 @@ impl App {
                                 TabKind::StandaloneLogcat { logs, .. } => push_logs(logs, lines),
                                 _ => {}
                             }
-                            if is_visible && tab.filter.auto_scroll {
-                                should_snap = Some(tab.scroll_id.clone());
+                            if is_visible {
+                                if tab.filter.auto_scroll {
+                                    should_snap = Some(tab.scroll_id.clone());
+                                } else {
+                                    tab.new_lines_while_paused += added;
+                                }
                             }
                         }
                         LogcatEvent::PidUpdated(new_pid) => match &mut tab.kind {
@@ -1648,6 +1710,8 @@ impl App {
             },
             filter: LogFilter::default(),
             scroll_id: scrollable::Id::unique(),
+            paused_anchor_seq: None,
+            new_lines_while_paused: 0,
         };
 
         self.windows.insert(
@@ -1951,6 +2015,8 @@ impl App {
                 },
                 filter: LogFilter::default(),
                 scroll_id: scrollable::Id::unique(),
+                paused_anchor_seq: None,
+                new_lines_while_paused: 0,
             };
             pw.tabs.push(tab);
             pw.active_tab_id = Some(tab_id);
@@ -2000,6 +2066,8 @@ impl App {
             },
             filter: LogFilter::default(),
             scroll_id: scrollable::Id::unique(),
+            paused_anchor_seq: None,
+            new_lines_while_paused: 0,
         };
         pw.tabs.push(tab);
         pw.active_tab_id = Some(tab_id);
@@ -2011,6 +2079,7 @@ impl App {
             .iter()
             .find(|d| d.platform == DevicePlatform::Android && d.is_runnable_now())
             .cloned();
+        let default_pkg = self.resolved_package_for_window(win_id);
 
         let tab_id = format!("logcat-{}", Uuid::new_v4());
         let tab = ConsoleTab {
@@ -2025,8 +2094,8 @@ impl App {
                     .as_ref()
                     .map(|d| d.name.clone())
                     .unwrap_or_else(|| "选择 Android 设备".to_string()),
-                package_filter: None,
-                custom_pkg_input: String::new(),
+                package_filter: default_pkg.clone(),
+                custom_pkg_input: default_pkg.clone().unwrap_or_default(),
                 available_packages: Vec::new(),
                 pid: None,
                 logcat: None,
@@ -2034,6 +2103,8 @@ impl App {
             },
             filter: LogFilter::default(),
             scroll_id: scrollable::Id::unique(),
+            paused_anchor_seq: None,
+            new_lines_while_paused: 0,
         };
 
         if let Some(WindowState::Project(pw)) = self.windows.get_mut(&win_id) {
@@ -2042,7 +2113,7 @@ impl App {
         }
 
         if let Some(dev) = first_android {
-            self.attach_standalone_logcat(win_id, &tab_id, Some(dev.id), None)
+            self.attach_standalone_logcat(win_id, &tab_id, Some(dev.id), Some(default_pkg))
         } else {
             Task::none()
         }
@@ -2115,23 +2186,39 @@ impl App {
                 device_id,
                 device_name,
                 package_filter,
+                custom_pkg_input,
                 pid,
                 logcat,
                 logs,
                 ..
             } = &mut tab.kind
             {
+                let device_changed = *device_id != new_device_id;
+                let pkg_changed = new_pkg_filter
+                    .as_ref()
+                    .is_some_and(|pf| pf != package_filter);
+
+                // If device & package filter are unchanged and stream is already running, do nothing
+                if !device_changed && !pkg_changed && logcat.is_some() {
+                    return Task::none();
+                }
+
                 if let Some(old) = logcat.take() {
                     old.stop();
                 }
-                let device_changed = *device_id != new_device_id;
                 *device_id = new_device_id.clone();
                 *device_name = dev_name.clone();
                 if let Some(pf) = new_pkg_filter {
+                    *custom_pkg_input = pf.clone().unwrap_or_default();
                     *package_filter = pf;
                 }
                 *pid = None;
-                logs.clear();
+                // Only clear logs when switching to a different device; keep existing logs when applying/changing package filter
+                if device_changed {
+                    logs.clear();
+                    tab.paused_anchor_seq = None;
+                    tab.new_lines_while_paused = 0;
+                }
 
                 let pkg_suffix = package_filter
                     .as_deref()
