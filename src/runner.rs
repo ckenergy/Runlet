@@ -39,6 +39,7 @@ impl MaintenanceAction {
 pub enum RunnerCommand {
     HotReload,
     HotRestart,
+    Input(String),
     Stop,
 }
 
@@ -47,6 +48,7 @@ pub enum RunnerEvent {
     Lines(Vec<LogLine>),
     Status(SessionStatus),
     DevToolsUrl(String),
+    CommandFinished(Option<i32>),
     Exited,
 }
 
@@ -66,6 +68,10 @@ impl RunnerHandle {
 
     pub fn stop(&self) {
         let _ = self.cmd_tx.send(RunnerCommand::Stop);
+    }
+
+    pub fn input(&self, value: String) {
+        let _ = self.cmd_tx.send(RunnerCommand::Input(value));
     }
 }
 
@@ -92,7 +98,7 @@ pub fn extract_devtools_url(line: &str) -> Option<String> {
     static URL_RE: OnceLock<Regex> = OnceLock::new();
     let re = URL_RE.get_or_init(|| Regex::new(r"https?://127\.0\.0\.1:\d+\S*").unwrap());
     let lower = line.to_lowercase();
-    if (lower.contains("devtools") || lower.contains("profiler") || lower.contains("vm service"))
+    if (lower.contains("devtools") || lower.contains("profiler"))
         && let Some(m) = re.find(line) {
             return Some(m.as_str().trim_end_matches(['.', ',', ')']).to_string());
         }
@@ -293,6 +299,7 @@ fn spawn_flutter_run(
                                 )]));
                             }
                         }
+                        RunnerCommand::Input(_) => {}
                         RunnerCommand::Stop => {
                             let _ = event_tx.send(RunnerEvent::Status(SessionStatus::Stopping));
                             let _ = event_tx.send(RunnerEvent::Lines(vec![make_system_log(
@@ -868,6 +875,193 @@ pub fn spawn_maintenance_task(
     });
 
     RunnerHandle { cmd_tx }
+}
+
+/// Run a user-entered shell command in the project's root directory.
+pub fn spawn_command_task(
+    catalog: SdkCatalog,
+    project: ProjectInfo,
+    command: String,
+    event_tx: mpsc::UnboundedSender<RunnerEvent>,
+) -> RunnerHandle {
+    let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<RunnerCommand>();
+
+    tokio::spawn(async move {
+        let env = build_process_env(&catalog, Some(&project.resolved_sdk));
+        #[cfg(windows)]
+        let (shell, args) = (PathBuf::from("cmd"), vec!["/Q".to_string(), "/D".to_string()]);
+        #[cfg(not(windows))]
+        let (shell, args) = (PathBuf::from("/bin/sh"), vec!["-s".to_string()]);
+
+        let mut cmd = Command::new(&shell);
+        cmd.args(&args)
+            .current_dir(&project.root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
+        configure_isolated_process_group(&mut cmd);
+        for (key, value) in &env {
+            cmd.env(key, value);
+        }
+
+        let mut child = match cmd.spawn() {
+            Ok(child) => child,
+            Err(error) => {
+                let message = format!("启动命令失败: {error}");
+                let _ = event_tx.send(RunnerEvent::Lines(vec![make_system_log(
+                    message.clone(), LogLevel::Error,
+                )]));
+                let _ = event_tx.send(RunnerEvent::Status(SessionStatus::Failed(message)));
+                let _ = event_tx.send(RunnerEvent::Exited);
+                return;
+            }
+        };
+
+        let child_pid = child.id();
+        register_child(child_pid);
+        let mut stdin = child.stdin.take();
+        if let Some(stdin) = stdin.as_mut()
+            && let Err(error) = write_shell_command(stdin, &command).await {
+                let message = format!("发送命令失败: {error}");
+                let _ = event_tx.send(RunnerEvent::Lines(vec![make_system_log(
+                    message.clone(), LogLevel::Error,
+                )]));
+                let _ = event_tx.send(RunnerEvent::Status(SessionStatus::Failed(message)));
+                kill_process_tree(child_pid);
+                let _ = child.kill().await;
+                let _ = child.wait().await;
+                unregister_child(child_pid);
+                let _ = event_tx.send(RunnerEvent::Exited);
+                return;
+        }
+        let _ = event_tx.send(RunnerEvent::Lines(vec![make_command_start(&command)]));
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let (line_tx, mut line_rx) = mpsc::unbounded_channel::<(String, bool)>();
+
+        if let Some(stdout) = stdout {
+            let tx = line_tx.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stdout).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if tx.send((line, false)).is_err() { break; }
+                }
+            });
+        }
+        if let Some(stderr) = stderr {
+            let tx = line_tx.clone();
+            tokio::spawn(async move {
+                let mut lines = BufReader::new(stderr).lines();
+                while let Ok(Some(line)) = lines.next_line().await {
+                    if tx.send((line, true)).is_err() { break; }
+                }
+            });
+        }
+        drop(line_tx);
+
+        let _ = event_tx.send(RunnerEvent::Status(SessionStatus::Running));
+
+        loop {
+            tokio::select! {
+                Some(input) = cmd_rx.recv() => {
+                    match input {
+                        RunnerCommand::Input(line) => {
+                            if let Some(stdin) = stdin.as_mut() {
+                                if let Err(error) = write_shell_command(stdin, &line).await {
+                                    let _ = event_tx.send(RunnerEvent::Lines(vec![make_system_log(
+                                        format!("发送命令失败: {error}"), LogLevel::Error,
+                                    )]));
+                                } else {
+                                    let _ = event_tx.send(RunnerEvent::Lines(vec![make_command_start(&line)]));
+                                }
+                            }
+                        }
+                        RunnerCommand::Stop => {
+                            let _ = event_tx.send(RunnerEvent::Status(SessionStatus::Stopping));
+                            kill_process_tree(child_pid);
+                            let _ = child.kill().await;
+                            let _ = child.wait().await;
+                            unregister_child(child_pid);
+                            let _ = event_tx.send(RunnerEvent::Status(SessionStatus::Stopped));
+                            let _ = event_tx.send(RunnerEvent::Exited);
+                            return;
+                        }
+                        RunnerCommand::HotReload | RunnerCommand::HotRestart => {}
+                    }
+                }
+                maybe_line = line_rx.recv() => {
+                    match maybe_line {
+                        Some((raw, is_stderr)) => {
+                            if !is_stderr
+                                && let Some(exit_code) = parse_shell_command_finished(&raw) {
+                                    let _ = event_tx.send(RunnerEvent::CommandFinished(exit_code));
+                                    continue;
+                                }
+                            let clean = strip_ansi(&raw);
+                            if !clean.trim().is_empty() {
+                                let level = classify_console_line(&clean, is_stderr);
+                                let line = LogLine {
+                                    seq: next_log_seq(),
+                                    timestamp: Local::now().format("%H:%M:%S%.3f").to_string(),
+                                    level,
+                                    tag: Some("命令行".to_string()),
+                                    pid: None,
+                                    raw: clean.clone(),
+                                    text: clean,
+                                };
+                                let _ = event_tx.send(RunnerEvent::Lines(vec![line]));
+                            }
+                        }
+                        None => break,
+                    }
+                }
+            }
+        }
+
+        let _ = child.wait().await;
+        unregister_child(child_pid);
+        let _ = event_tx.send(RunnerEvent::Status(SessionStatus::Stopped));
+        let _ = event_tx.send(RunnerEvent::Exited);
+    });
+
+    RunnerHandle { cmd_tx }
+}
+
+async fn write_shell_command(
+    stdin: &mut tokio::process::ChildStdin,
+    command: &str,
+) -> std::io::Result<()> {
+    #[cfg(windows)]
+    let wrapped = format!("{command}\necho __RUNLET_DONE__%ERRORLEVEL%\n");
+    #[cfg(not(windows))]
+    let wrapped = {
+        let quoted = format!("'{}'", command.replace('\'', "'\\''"));
+        format!("eval {quoted}\nprintf '\\036RUNLET_DONE:%s\\037\\n' \"$?\"\n")
+    };
+    stdin.write_all(wrapped.as_bytes()).await?;
+    stdin.flush().await
+}
+
+fn parse_shell_command_finished(line: &str) -> Option<Option<i32>> {
+    #[cfg(windows)]
+    let code = line.strip_prefix("__RUNLET_DONE__")?;
+    #[cfg(not(windows))]
+    let code = line.strip_prefix("\u{1e}RUNLET_DONE:")?.strip_suffix('\u{1f}')?;
+    Some(code.trim().parse::<i32>().ok())
+}
+
+fn make_command_start(command: &str) -> LogLine {
+    let display = format!("▶ {command}");
+    LogLine {
+        seq: next_log_seq(),
+        timestamp: Local::now().format("%H:%M:%S%.3f").to_string(),
+        level: LogLevel::System,
+        tag: Some("命令开始".to_string()),
+        pid: None,
+        raw: display.clone(),
+        text: display,
+    }
 }
 
 #[cfg(test)]

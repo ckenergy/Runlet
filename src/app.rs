@@ -14,7 +14,7 @@ use crate::process_guard::kill_all_tracked_children;
 use crate::project::{detect_android_package_id, inspect_project};
 use crate::runner::{
     MaintenanceAction, RunnerEvent, RunnerHandle, make_system_log, spawn_maintenance_task,
-    spawn_run_session,
+    spawn_command_task, spawn_run_session,
 };
 use crate::sdk::discover_sdk_catalog;
 use crate::store::{load_store, save_store};
@@ -50,6 +50,7 @@ pub struct LogFilter {
     pub search: String,
     pub use_regex: bool,
     pub auto_scroll: bool,
+    pub log_font_size: u16,
 }
 
 impl Default for LogFilter {
@@ -64,6 +65,7 @@ impl Default for LogFilter {
             search: String::new(),
             use_regex: false,
             auto_scroll: true,
+            log_font_size: 12,
         }
     }
 }
@@ -153,6 +155,17 @@ pub enum TabKind {
         logcat: Option<LogcatHandle>,
         logs: VecDeque<LogLine>,
     },
+    CommandLine {
+        status: SessionStatus,
+        runner: Option<RunnerHandle>,
+        command_input: String,
+        command_history: Vec<String>,
+        history_index: Option<usize>,
+        history_draft: String,
+        command_queue: VecDeque<String>,
+        active_command: Option<String>,
+        logs: VecDeque<LogLine>,
+    },
 }
 
 pub struct ConsoleTab {
@@ -207,6 +220,7 @@ impl ConsoleTab {
             },
             TabKind::Maintenance { logs, .. } => logs,
             TabKind::StandaloneLogcat { logs, .. } => logs,
+            TabKind::CommandLine { logs, .. } => logs,
         }
     }
 
@@ -223,12 +237,15 @@ impl ConsoleTab {
             },
             TabKind::Maintenance { logs, .. } => logs,
             TabKind::StandaloneLogcat { logs, .. } => logs,
+            TabKind::CommandLine { logs, .. } => logs,
         }
     }
 
     pub fn is_running(&self) -> bool {
         match &self.kind {
-            TabKind::RunSession { status, .. } | TabKind::Maintenance { status, .. } => {
+            TabKind::RunSession { status, .. }
+            | TabKind::Maintenance { status, .. }
+            | TabKind::CommandLine { status, .. } => {
                 status.is_active()
             }
             TabKind::StandaloneLogcat { logcat, .. } => logcat.is_some(),
@@ -254,6 +271,14 @@ impl ConsoleTab {
                 }
             }
             TabKind::Maintenance { runner, status, .. } => {
+                if let Some(h) = runner.take() {
+                    h.stop();
+                }
+                if status.is_active() {
+                    *status = SessionStatus::Stopped;
+                }
+            }
+            TabKind::CommandLine { runner, status, .. } => {
                 if let Some(h) = runner.take() {
                     h.stop();
                 }
@@ -497,6 +522,11 @@ pub enum Message {
     SelectTab(window::Id, String),
     CloseTab(window::Id, String),
     AddStandaloneLogcatTab(window::Id),
+    AddCommandLineTab(window::Id),
+    CommandLineInputChanged(window::Id, String, String),
+    CommandHistoryNavigate(window::Id, String, bool),
+    RunCommandLine(window::Id, String),
+    StopCommandLine(window::Id, String),
     SwitchStreamView(window::Id, String, StreamView),
     StandaloneLogcatPickDevice(window::Id, String, String),
     StandaloneLogcatPackagesLoaded(window::Id, String, Vec<String>),
@@ -507,6 +537,7 @@ pub enum Message {
 
     // Log filtering & AI copy
     ToggleLogLevel(window::Id, String, LogLevel),
+    AdjustLogFontSize(window::Id, String, i8),
     LogSearchChanged(window::Id, String, String),
     ToggleRegex(window::Id, String),
     ToggleAutoScroll(window::Id, String),
@@ -987,15 +1018,25 @@ impl App {
             }
             Message::OpenDevTools(win_id) => {
                 if let Some(WindowState::Project(pw)) = self.windows.get_mut(&win_id) {
-                    let url = pw.active_tab().and_then(|t| match &t.kind {
-                        TabKind::RunSession { devtools_url, .. } => devtools_url.clone(),
+                    let tab_info = pw.active_tab().and_then(|t| match &t.kind {
+                        TabKind::RunSession {
+                            status,
+                            devtools_url,
+                            ..
+                        } => Some((status.is_active(), devtools_url.clone())),
                         _ => None,
                     });
-                    if let Some(url) = url {
-                        let _ = open::that(&url);
-                        pw.toast = Some("已在浏览器打开 Flutter DevTools".to_string());
-                    } else {
-                        pw.toast = Some("尚未检测到 DevTools 地址（需等待 Flutter 启动完成）".to_string());
+                    match tab_info {
+                        Some((true, Some(url))) => {
+                            let _ = open::that(&url);
+                            pw.toast = Some("已在浏览器打开 Flutter DevTools".to_string());
+                        }
+                        Some((false, _)) => {
+                            pw.toast = Some("当前运行会话已停止，DevTools 服务已关闭".to_string());
+                        }
+                        _ => {
+                            pw.toast = Some("尚未检测到 DevTools 地址（需等待 Flutter 启动完成）".to_string());
+                        }
                     }
                 }
                 Task::none()
@@ -1024,6 +1065,58 @@ impl App {
             }
             Message::AddStandaloneLogcatTab(win_id) => {
                 self.add_standalone_logcat_tab(win_id)
+            }
+            Message::AddCommandLineTab(win_id) => {
+                self.add_command_line_tab(win_id);
+                Task::none()
+            }
+            Message::CommandLineInputChanged(win_id, tab_id, value) => {
+                if let Some(tab) = self.find_tab_mut(win_id, &tab_id)
+                    && let TabKind::CommandLine { command_input, history_index, history_draft, .. } = &mut tab.kind {
+                        *command_input = value;
+                        *history_index = None;
+                        *history_draft = command_input.clone();
+                    }
+                Task::none()
+            }
+            Message::CommandHistoryNavigate(win_id, tab_id, older) => {
+                if let Some(tab) = self.find_tab_mut(win_id, &tab_id)
+                    && let TabKind::CommandLine { command_input, command_history, history_index, history_draft, .. } = &mut tab.kind {
+                        if command_history.is_empty() { return Task::none(); }
+                        if older {
+                            let next = history_index.map_or(command_history.len() - 1, |i| i.saturating_sub(1));
+                            if history_index.is_none() { *history_draft = command_input.clone(); }
+                            *history_index = Some(next);
+                            *command_input = command_history[next].clone();
+                        } else if let Some(index) = *history_index {
+                            if index + 1 < command_history.len() {
+                                *history_index = Some(index + 1);
+                                *command_input = command_history[index + 1].clone();
+                            } else {
+                                *history_index = None;
+                                *command_input = history_draft.clone();
+                            }
+                        }
+                    }
+                Task::none()
+            }
+            Message::RunCommandLine(win_id, tab_id) => {
+                self.run_command_line(win_id, &tab_id);
+                Task::none()
+            }
+            Message::StopCommandLine(win_id, tab_id) => {
+                if let Some(tab) = self.find_tab_mut(win_id, &tab_id)
+                    && let TabKind::CommandLine { runner, active_command, command_queue, logs, .. } = &mut tab.kind
+                    && let Some(runner) = runner.as_ref() {
+                        if let Some(command) = active_command.take() {
+                            push_logs(logs, vec![make_command_result(format!("■ 已停止：{command}"), LogLevel::Warn)]);
+                        }
+                        while let Some(command) = command_queue.pop_front() {
+                            push_logs(logs, vec![make_command_result(format!("■ 已取消排队命令：{command}"), LogLevel::Warn)]);
+                        }
+                        runner.stop();
+                    }
+                Task::none()
             }
             Message::SwitchStreamView(win_id, tab_id, target_view) => {
                 self.switch_session_stream_view(win_id, &tab_id, target_view);
@@ -1091,6 +1184,13 @@ impl App {
             Message::ToggleLogLevel(win_id, tab_id, level) => {
                 if let Some(tab) = self.find_tab_mut(win_id, &tab_id) {
                     tab.filter.toggle_level(level);
+                }
+                Task::none()
+            }
+            Message::AdjustLogFontSize(win_id, tab_id, delta) => {
+                if let Some(tab) = self.find_tab_mut(win_id, &tab_id) {
+                    tab.filter.log_font_size = (tab.filter.log_font_size as i16 + delta as i16)
+                        .clamp(9, 24) as u16;
                 }
                 Task::none()
             }
@@ -1447,6 +1547,24 @@ impl App {
             return Task::none();
         }
 
+        if !modifiers.command() && !modifiers.alt() {
+            let history_direction = match key {
+                keyboard::Key::Named(keyboard::key::Named::ArrowUp) => Some(true),
+                keyboard::Key::Named(keyboard::key::Named::ArrowDown) => Some(false),
+                _ => None,
+            };
+            if let Some(older) = history_direction
+                && let Some(tab_id) = match self.windows.get(&win_id) {
+                    Some(WindowState::Project(pw)) => pw.active_tab().and_then(|tab| {
+                        matches!(tab.kind, TabKind::CommandLine { .. }).then(|| tab.id.clone())
+                    }),
+                    _ => None,
+                }
+            {
+                return self.update(Message::CommandHistoryNavigate(win_id, tab_id, older));
+            }
+        }
+
         if modifiers.command()
             && let keyboard::Key::Character(ref ch) = key {
                 match ch.to_lowercase().as_str() {
@@ -1524,6 +1642,7 @@ impl App {
                                 TabKind::RunSession { run_logs, .. } => push_logs(run_logs, lines),
                                 TabKind::Maintenance { logs, .. } => push_logs(logs, lines),
                                 TabKind::StandaloneLogcat { logs, .. } => push_logs(logs, lines),
+                                TabKind::CommandLine { logs, .. } => push_logs(logs, lines),
                             }
                             if is_showing_run {
                                 if tab.filter.auto_scroll {
@@ -1552,6 +1671,9 @@ impl App {
                                 TabKind::Maintenance { status, .. } => {
                                     *status = new_status;
                                 }
+                                TabKind::CommandLine { status, .. } => {
+                                    *status = new_status;
+                                }
                                 _ => {}
                             }
                         }
@@ -1560,10 +1682,53 @@ impl App {
                                 *devtools_url = Some(url);
                             }
                         }
+                        RunnerEvent::CommandFinished(exit_code) => {
+                            if let TabKind::CommandLine {
+                                active_command, command_queue, runner, logs, ..
+                            } = &mut tab.kind {
+                                let completed = active_command.take().unwrap_or_else(|| "命令".to_string());
+                                let result_line = match exit_code {
+                                    Some(0) => make_command_result(format!("✓ 完成：{completed}（退出码 0）"), LogLevel::System),
+                                    Some(code) => make_command_result(format!("✕ 失败：{completed}（退出码 {code}）"), LogLevel::Error),
+                                    None => make_command_result(format!("命令结束：{completed}（退出码未知）"), LogLevel::Warn),
+                                };
+                                push_logs(logs, vec![result_line]);
+                                if let Some(next) = command_queue.pop_front() {
+                                    *active_command = Some(next.clone());
+                                    if let Some(runner) = runner.as_ref() {
+                                        runner.input(next);
+                                    }
+                                }
+                            }
+                        }
                         RunnerEvent::Exited => match &mut tab.kind {
-                            TabKind::RunSession { runner, .. }
-                            | TabKind::Maintenance { runner, .. } => {
+                            TabKind::RunSession {
+                                runner,
+                                devtools_url,
+                                ..
+                            } => {
                                 *runner = None;
+                                *devtools_url = None;
+                            }
+                            TabKind::Maintenance { runner, .. } => {
+                                *runner = None;
+                            }
+                            TabKind::CommandLine {
+                                runner, active_command, command_queue, logs, ..
+                            } => {
+                                *runner = None;
+                                if let Some(command) = active_command.take() {
+                                    push_logs(logs, vec![make_command_result(
+                                        format!("Shell 已结束：{command}"),
+                                        LogLevel::Warn,
+                                    )]);
+                                }
+                                while let Some(command) = command_queue.pop_front() {
+                                    push_logs(logs, vec![make_command_result(
+                                        format!("Shell 已结束，未执行：{command}"),
+                                        LogLevel::Warn,
+                                    )]);
+                                }
                             }
                             _ => {}
                         },
@@ -2119,6 +2284,81 @@ impl App {
         }
     }
 
+    fn add_command_line_tab(&mut self, win_id: window::Id) {
+        let tab_id = format!("command-{}", Uuid::new_v4());
+        let tab = ConsoleTab {
+            id: tab_id.clone(),
+            title: "命令行".to_string(),
+            kind: TabKind::CommandLine {
+                status: SessionStatus::Stopped,
+                runner: None,
+                command_input: String::new(),
+                command_history: Vec::new(),
+                history_index: None,
+                history_draft: String::new(),
+                command_queue: VecDeque::new(),
+                active_command: None,
+                logs: VecDeque::new(),
+            },
+            filter: LogFilter::default(),
+            scroll_id: scrollable::Id::unique(),
+            paused_anchor_seq: None,
+            new_lines_while_paused: 0,
+        };
+        if let Some(WindowState::Project(pw)) = self.windows.get_mut(&win_id) {
+            pw.tabs.push(tab);
+            pw.active_tab_id = Some(tab_id);
+        }
+    }
+
+    fn run_command_line(&mut self, win_id: window::Id, tab_id: &str) {
+        let Some(WindowState::Project(pw)) = self.windows.get_mut(&win_id) else { return; };
+        let Some(tab) = pw.tabs.iter_mut().find(|t| t.id == tab_id) else { return; };
+        let TabKind::CommandLine {
+            status, runner, command_input, command_history, history_index,
+            history_draft, command_queue, active_command, logs,
+        } = &mut tab.kind else { return; };
+        let command = command_input.trim().to_string();
+        if command.is_empty() { return; }
+        if command_history.last() != Some(&command) {
+            command_history.push(command.clone());
+        }
+        *history_index = None;
+        *history_draft = String::new();
+        *command_input = String::new();
+
+        if status.is_active() {
+            if active_command.is_some() {
+                let queue_position = command_queue.len() + 1;
+                push_logs(logs, vec![make_command_queued_log(&command, queue_position)]);
+                command_queue.push_back(command);
+            } else if let Some(runner) = runner.as_ref() {
+                *active_command = Some(command.clone());
+                runner.input(command);
+            }
+            return;
+        }
+
+        let project = pw.project.clone();
+        *status = SessionStatus::Starting;
+        *runner = None;
+        *active_command = Some(command.clone());
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<RunnerEvent>();
+        let fwd_tx = self.event_tx.clone();
+        let fwd_tab = tab_id.to_string();
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                if fwd_tx.send(BackendEvent::Runner { win_id, tab_id: fwd_tab.clone(), event: ev }).is_err() { break; }
+            }
+        });
+        let handle = spawn_command_task(self.catalog.clone(), project, command, tx);
+        if let Some(tab) = self.find_tab_mut(win_id, tab_id)
+            && let TabKind::CommandLine { runner, .. } = &mut tab.kind {
+                *runner = Some(handle);
+            }
+    }
+
     fn switch_session_stream_view(&mut self, win_id: window::Id, tab_id: &str, target: StreamView) {
         let catalog = self.catalog.clone();
         let fwd_tx = self.event_tx.clone();
@@ -2336,6 +2576,31 @@ fn push_logs(buf: &mut VecDeque<LogLine>, lines: Vec<LogLine>) {
             buf.pop_front();
         }
         buf.push_back(line);
+    }
+}
+
+fn make_command_queued_log(command: &str, position: usize) -> LogLine {
+    let text = format!("⏳ 排队 #{position}：{command}");
+    LogLine {
+        seq: crate::logcat::next_log_seq(),
+        timestamp: chrono::Local::now().format("%H:%M:%S%.3f").to_string(),
+        level: LogLevel::Warn,
+        tag: Some("命令行".to_string()),
+        pid: None,
+        raw: text.clone(),
+        text,
+    }
+}
+
+fn make_command_result(text: String, level: LogLevel) -> LogLine {
+    LogLine {
+        seq: crate::logcat::next_log_seq(),
+        timestamp: chrono::Local::now().format("%H:%M:%S%.3f").to_string(),
+        level,
+        tag: Some("命令行".to_string()),
+        pid: None,
+        raw: text.clone(),
+        text,
     }
 }
 

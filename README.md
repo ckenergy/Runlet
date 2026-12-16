@@ -56,6 +56,7 @@ In the AI-assisted coding workflow (Cursor, Antigravity, Claude Code, Codex, Win
 - **Multi-Tab Console & Standalone Logcat**:
   - Per-session console tabs with instant switching between **Run Output** and **App Logcat** (automatically tracks live app PID across restarts).
   - Open `+ Logcat` tabs or a dedicated **Standalone Logcat Window** for any connected Android device (all processes or filtered by any installed/custom package name).
+  - **Project Command Line** tab for running shell commands from the project root, streaming output, and stopping long-running commands.
   - Level filters (`V / D / I / W / E`), keyword & regex (`.*`) search, auto-scroll pause, click-to-copy line, and AI-ready copy buttons (**Copy Errors**, **Copy Filtered**, **Last 100 Lines**).
 - **Multi-Version FVM & Multi-JDK Support**:
   - Automatically resolves per-project Flutter SDK (`.fvm/flutter_sdk`, `.fvmrc`, `.fvm/fvm_config.json`, FVM default, or `PATH`) and Gradle JDK (`.idea/gradle.xml` `gradleJvm` matched against local JDKs & Android Studio JBR), with per-project override pickers.
@@ -223,6 +224,7 @@ src/
 - **多标签日志台 + 独立增强型 Logcat**：
   - 每个运行会话独立标签页，Android 目标支持随时切换「**Run 输出**」与自动锁包名、跨重启追踪 PID 的「**应用 Logcat**」。
   - 无需启动项目，随时可点 `+ Logcat` 或打开**独立 Logcat 窗口**连接任意 Android 设备，支持全量日志或按任意包名过滤。
+  - **项目命令行**标签可在项目根目录执行 Shell 命令、实时查看输出并停止长时间运行的命令。
   - 支持日志级别过滤（`V / D / I / W / E`）、关键词与正则（`.*`）检索、自动滚底开关、单行点击复制，以及「**复制报错 / 复制过滤 / 近 100 行**」一键发给 AI 排查。
 - **FVM 多版本 Flutter & 多版本 JDK 自动识别**：
   - 按项目自动识别 `.fvm/flutter_sdk` / `.fvmrc` / `.fvm/fvm_config.json` 与 `.idea/gradle.xml` 的 `gradleJvm`，并枚举本机全部 FVM 版本、系统 JDK 与 Android Studio 内置 JBR，支持按项目手动切换覆盖。

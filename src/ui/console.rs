@@ -20,7 +20,9 @@ pub fn view_project_console<'a>(
     for tab in &pw.tabs {
         let is_active = pw.active_tab_id.as_deref() == Some(tab.id.as_str());
         let dot_color = match &tab.kind {
-            TabKind::RunSession { status, .. } | TabKind::Maintenance { status, .. } => {
+            TabKind::RunSession { status, .. }
+            | TabKind::Maintenance { status, .. }
+            | TabKind::CommandLine { status, .. } => {
                 status_color(status)
             }
             TabKind::StandaloneLogcat { logcat, .. } => {
@@ -65,6 +67,12 @@ pub fn view_project_console<'a>(
                 .padding(Padding::from([4, 9]))
                 .style(theme::selector_pill_button)
                 .on_press(Message::AddStandaloneLogcatTab(win_id)),
+        )
+        .push(
+            button(text("+ 命令行").size(11).color(theme::FLUTTER_CYAN))
+                .padding(Padding::from([4, 9]))
+                .style(theme::selector_pill_button)
+                .on_press(Message::AddCommandLineTab(win_id)),
         )
         .push(Space::with_width(Length::Fill));
 
@@ -258,9 +266,94 @@ pub fn view_single_tab_console<'a>(
             .style(theme::surface_container)
             .into(),
         ),
+        TabKind::CommandLine { status, command_input, command_queue, .. } => {
+            let run_id = tab_id.clone();
+            let stop_id = tab_id.clone();
+            let running = status.is_active();
+            let mut controls = row![
+                text(if status.is_active() {
+                    format!("运行中 · 排队 {} 条", command_queue.len())
+                } else {
+                    format!("状态: {}", status.label())
+                }).size(11).color(status_color(status)),
+                text_input("输入命令并回车；运行中提交会排队（↑↓ 查看历史）", command_input)
+                    .size(12)
+                    .padding(Padding::from([11, 9]))
+                    .width(Length::Fill)
+                    .style(theme::dark_text_input)
+                    .on_input({
+                        let input_id = tab_id.clone();
+                        move |value| Message::CommandLineInputChanged(win_id, input_id.clone(), value)
+                    })
+                    .id(iced::widget::text_input::Id::new(tab_id.clone()))
+                    .on_submit(Message::RunCommandLine(win_id, run_id.clone())),
+            ]
+            .spacing(8)
+            .align_y(Alignment::Center);
+            controls = controls.push(
+                button(text(if running { "发送" } else { "运行" }).size(11))
+                    .padding([4, 10])
+                    .style(theme::run_action_button)
+                    .on_press(Message::RunCommandLine(win_id, run_id)),
+            );
+            if running {
+                controls = controls.push(
+                    button(text("停止").size(11))
+                        .padding([4, 10])
+                        .style(theme::stop_action_button)
+                        .on_press(Message::StopCommandLine(win_id, stop_id)),
+                );
+            }
+            Some(container(controls)
+                .padding(Padding::from([5, 10]))
+                .width(Length::Fill)
+                .style(theme::surface_container)
+                .into())
+        }
     };
 
     // Filter & AI Copy toolbar
+    let command_queue_panel: Option<Element<'a, Message>> = match &tab.kind {
+        TabKind::CommandLine { command_queue, .. } if !command_queue.is_empty() => {
+            let mut queue_rows = column![].spacing(3);
+            for (index, command) in command_queue.iter().enumerate() {
+                queue_rows = queue_rows.push(
+                    row![
+                        text(format!("{}", index + 1))
+                            .size(11)
+                            .color(theme::WARN_AMBER)
+                            .width(Length::Fixed(24.0)),
+                        text(command)
+                            .size(11)
+                            .font(Font::MONOSPACE)
+                            .color(theme::TEXT_PRIMARY)
+                            .width(Length::Fill),
+                    ]
+                    .spacing(8)
+                    .align_y(Alignment::Center),
+                );
+            }
+            Some(
+                container(
+                    column![
+                        text(format!("排队命令 · {}", command_queue.len()))
+                            .size(11)
+                            .color(theme::WARN_AMBER),
+                        scrollable(queue_rows)
+                            .height(Length::Fixed(62.0))
+                            .style(theme::dark_scrollable),
+                    ]
+                    .spacing(4),
+                )
+                .padding(Padding::from([6, 10]))
+                .width(Length::Fill)
+                .style(theme::surface_container)
+                .into(),
+            )
+        }
+        _ => None,
+    };
+
     let filter_bar = view_filter_bar(win_id, tab);
 
     // Filtered log rows
@@ -325,13 +418,13 @@ pub fn view_single_tab_console<'a>(
             let prefix_is_ascii = prefix.is_ascii();
 
             let mut prefix_text = text(prefix)
-                .size(11)
+                .size(tab.filter.log_font_size)
                 .color(Color::from_rgba(lvl_color.r, lvl_color.g, lvl_color.b, 0.72));
             if prefix_is_ascii {
                 prefix_text = prefix_text.font(Font::MONOSPACE);
             }
             let mut msg_text = text(&line.text)
-                .size(12)
+                .size(tab.filter.log_font_size)
                 .width(Length::Fill)
                 .color(lvl_color);
             if line.text.is_ascii() {
@@ -359,8 +452,11 @@ pub fn view_single_tab_console<'a>(
     if let Some(sub) = sub_header {
         root_col = root_col.push(sub);
     }
+    root_col = root_col.push(filter_bar);
+    if let Some(queue_panel) = command_queue_panel {
+        root_col = root_col.push(queue_panel);
+    }
     root_col = root_col
-        .push(filter_bar)
         .push(horizontal_rule(1))
         .push(
             container(log_scroll)
@@ -591,11 +687,23 @@ fn view_filter_bar<'a>(win_id: window::Id, tab: &'a ConsoleTab) -> Element<'a, M
     let copy_last_btn = button(text("近100行").size(11))
         .padding([3, 8])
         .style(theme::selector_pill_button)
-        .on_press(Message::CopyLogs(win_id, tid, CopyMode::Last100));
+        .on_press(Message::CopyLogs(win_id, tid.clone(), CopyMode::Last100));
 
     let count_text = text(format!("{} 行", tab.active_logs().len()))
         .size(11)
         .color(theme::TEXT_MUTED);
+
+    let font_down_btn = button(text("A−").size(11))
+        .padding([3, 6])
+        .style(theme::selector_pill_button)
+        .on_press(Message::AdjustLogFontSize(win_id, tid.clone(), -1));
+    let font_size_text = text(format!("{} px", tab.filter.log_font_size))
+        .size(10)
+        .color(theme::TEXT_MUTED);
+    let font_up_btn = button(text("A+").size(11))
+        .padding([3, 6])
+        .style(theme::selector_pill_button)
+        .on_press(Message::AdjustLogFontSize(win_id, tid.clone(), 1));
 
     container(
         row![
@@ -605,6 +713,9 @@ fn view_filter_bar<'a>(win_id: window::Id, tab: &'a ConsoleTab) -> Element<'a, M
             auto_scroll_btn,
             clear_btn,
             Space::with_width(Length::Fill),
+            font_down_btn,
+            font_size_text,
+            font_up_btn,
             count_text,
             copy_errors_btn,
             copy_filtered_btn,

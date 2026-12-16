@@ -106,25 +106,31 @@ pub fn view_toolbar<'a>(
         .on_press(Message::SetBuildMode(win_id, next_mode));
 
     // 5. Run / Stop / Hot Reload / Hot Restart / DevTools buttons
-    let run_label = if selected_connected.len() > 1 {
+    let active_tab = pw.active_tab();
+    let is_active_running = active_tab.is_some_and(|t| t.is_running());
+    let run_label = if is_active_running {
+        "运行中".to_string()
+    } else if selected_connected.len() > 1 {
         format!("并行({})", selected_connected.len())
     } else {
         "运行".to_string()
     };
-    let run_btn = button(
-        row![
-            icons::play(12.0, theme::RUN_GREEN),
-            text(run_label).size(12),
-        ]
-        .spacing(5)
-        .align_y(Alignment::Center),
-    )
+    let mut run_btn = button(row![
+        if is_active_running {
+            icons::play(12.0, theme::TEXT_MUTED)
+        } else {
+            icons::play(12.0, theme::RUN_GREEN)
+        },
+        text(run_label).size(12),
+    ]
+    .spacing(5)
+    .align_y(Alignment::Center))
     .padding(Padding::from([5, 11]))
-    .style(theme::run_action_button)
-    .on_press(Message::RunSelected(win_id));
+    .style(theme::run_action_button);
+    if !is_active_running {
+        run_btn = run_btn.on_press(Message::RunSelected(win_id));
+    }
 
-    let active_tab = pw.active_tab();
-    let is_active_running = active_tab.is_some_and(|t| t.is_running());
     let is_active_flutter_running = active_tab.is_some_and(|t| {
         matches!(
             &t.kind,
@@ -140,9 +146,10 @@ pub fn view_toolbar<'a>(
         matches!(
             &t.kind,
             TabKind::RunSession {
+                status,
                 devtools_url: Some(_),
                 ..
-            }
+            } if status.is_active()
         )
     });
 
